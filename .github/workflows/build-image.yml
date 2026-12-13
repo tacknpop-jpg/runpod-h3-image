@@ -1,0 +1,73 @@
+name: build-h3-image
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: write
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: Checkout worker-comfyui source
+        uses: actions/checkout@v4
+        with:
+          repository: runpod-workers/worker-comfyui
+          path: worker-src
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build worker base with ComfyUI 0.48.2
+        uses: docker/build-push-action@v6
+        with:
+          context: worker-src
+          target: base
+          build-args: |
+            COMFYUI_VERSION=0.48.2
+          tags: ghcr.io/tacknpop-jpg/runpod-h3-image:base-0482
+          push: true
+      - name: Reclaim disk after base build
+        run: |
+          docker system prune -af
+          df -h /
+      - name: Install crane
+        run: |
+          curl -sL https://github.com/google/go-containerregistry/releases/download/v0.20.4/go-containerregistry_Linux_x86_64.tar.gz -o /tmp/crane.tgz
+          tar -xzf /tmp/crane.tgz -C /tmp crane
+          sudo install -m 0755 /tmp/crane /usr/local/bin/crane
+          crane version
+      - name: Log crane in to GHCR
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | crane auth login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Build model layers
+        run: |
+          set -euo pipefail
+          mkdir -p work layers
+          make_layer () {
+            local url="$1" destdir="$2" fname="$3" out="$4"
+            mkdir -p "work/$destdir"
+            curl -fL --retry 3 -o "work/$destdir/$fname" "$url"
+            tar --owner=0 --group=0 --numeric-owner -cf "layers/$out" -C work "$destdir"
+            rm -rf work
+            mkdir -p work
+            df -h /
+          }
+          BASE="https://huggingface.co/Comfy-Org/MiniMax-H3-Image/resolve/main"
+          make_layer "$BASE/diffusion_models/minimax_h3_image_pruned_w4a8.safetensors" "comfyui/models/diffusion_models" "minimax_h3_image_pruned_w4a8.safetensors" "dit.tar"
+          make_layer "$BASE/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors" "comfyui/models/text_encoders" "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors" "encoder.tar"
+          make_layer "$BASE/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors" "comfyui/models/text_encoders" "qwen3.5_9b_w4a8_gptq.safetensors" "pe.tar"
+          make_layer "$BASE/vae/minimax_h3_image_vae_fp16.safetensors" "comfyui/models/vae" "minimax_h3_image_vae_fp16.safetensors" "vae.tar"
+          ls -la layers
+      - name: Append models and push final image
+        run: |
+          crane append -b ghcr.io/tacknpop-jpg/runpod-h3-image:base-0482 -f layers/dit.tar -f layers/encoder.tar -f layers/pe.tar -f layers/vae.tar -t ghcr.io/tacknpop-jpg/runpod-h3-image:v1
+          crane manifest ghcr.io/tacknpop-jpg/runpod-h3-image:v1 | head -c 2000
+          echo
+          crane digest ghcr.io/tacknpop-jpg/runpod-h3-image:v1
